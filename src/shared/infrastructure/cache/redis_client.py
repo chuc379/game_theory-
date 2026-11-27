@@ -84,6 +84,12 @@ class RedisClient:
                 data[k] = v
         await self.client.hset(key, mapping=data)
 
+    async def hsetnx(self, key: str, field: str, value: Any) -> bool:
+        """Set a hash field only when it does not already exist."""
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value)
+        return bool(await self.client.hsetnx(key, field, value))
+
     async def hget(self, key: str, field: str) -> Optional[str]:
         """Get hash field"""
         return await self.client.hget(key, field)

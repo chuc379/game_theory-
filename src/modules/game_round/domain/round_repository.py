@@ -10,7 +10,8 @@ class IGuessRepository(ABC):
     """Guess repository interface"""
 
     @abstractmethod
-    async def save(self, room_id: str, round_id: int, guess: PlayerGuess) -> None:
+    async def save(self, room_id: str, round_id: int, guess: PlayerGuess) -> bool:
+        """Save the first guess for a player in a round; return False on duplicates."""
         pass
 
     @abstractmethod

@@ -112,6 +112,10 @@ class GameApplication:
             # Setup broker subscriptions
             await self._setup_event_consumer()
 
+            # Resume any round that was still counting down when this process
+            # started (deadlines are persisted in Redis).
+            await self._restore_round_timers()
+
             # Buffer calculate requests even when the worker service is down so
             # they are replayed instead of dropped.
             message_publisher.ensure_queue(
@@ -210,18 +214,59 @@ class GameApplication:
 
         info = await self.room_controller.get_room(room_id) or {}
 
+        # The deadline lives in Redis so it survives a gateway restart. Fall
+        # back to it when this process has no in-memory timer yet.
+        deadline = self.round_deadlines.get(room_id)
+        if not deadline and round_status == RoundStatus.LOCKED:
+            deadline = await self.room_controller.room_repo.get_round_deadline(
+                room_id
+            )
+            if deadline:
+                self.round_deadlines[room_id] = int(deadline)
+        deadline = int(deadline) if deadline else 0
+
+        time_left = 0
+        if round_status == RoundStatus.LOCKED and deadline:
+            time_left = max(0, int(math.ceil(deadline / 1000 - time.time())))
+
+        # Snapshot the last finished round so a reload/reconnect can rebuild
+        # the result panel without having to replay the event stream.
+        last_result = None
+        if round_status == RoundStatus.ENDED and current_round > 0:
+            find_payload = getattr(self.result_repo, "find_payload", None)
+            if find_payload:
+                try:
+                    last_result = await find_payload(room_id, current_round)
+                except Exception as e:
+                    logger.warning(
+                        f"Could not load last result for {room_id}: {e}"
+                    )
+
+        # Newest first in Redis; the charts expect oldest -> newest.
+        try:
+            round_history = list(
+                reversed(
+                    await self.room_controller.room_repo.get_history(room_id)
+                )
+            )
+        except Exception as e:
+            logger.warning(f"Could not load round history for {room_id}: {e}")
+            round_history = []
+
+        revision = await self.room_controller.room_repo.get_revision(room_id)
+
         return {
             "room_id": room_id,
+            "revision": revision,
             "current_round": current_round,
             "round_status": round_status,
-            "round_deadline": self.round_deadlines.get(room_id),
-            "time_left": (
-                self._round_time_left(room_id)
-                if round_status == RoundStatus.LOCKED
-                else 0
-            ),
+            "round_deadline": deadline or None,
+            "time_left": time_left,
             "players": player_entries,
             "scoreboard": scoreboard,
+            "last_result": last_result,
+            "last_result_round": current_round if last_result else None,
+            "round_history": round_history,
             "started_lives": STARTING_LIVES,
             "owner_mc": info.get("owner_mc"),
             "config": SessionPolicyFactory.describe(info.get("config")),
@@ -230,7 +275,11 @@ class GameApplication:
     async def _broadcast_room_state(self, room_id: str, skip_sid: str = None) -> dict:
         """Push the authoritative room state to every client in the room"""
         try:
+            # Every broadcast gets a new revision so clients can drop a stale
+            # snapshot that arrives after a newer one.
+            revision = await self.room_controller.room_repo.next_revision(room_id)
             state = await self._build_room_state(room_id)
+            state["revision"] = revision
             await socket_gateway.emit_async(
                 "room_state",
                 state,
@@ -268,12 +317,16 @@ class GameApplication:
             return 0
         return max(0, int(math.ceil(deadline / 1000 - time.time())))
 
-    def _cancel_round_timer(self, room_id: str) -> None:
+    async def _cancel_round_timer(self, room_id: str) -> None:
         """Stop the countdown of a room (round ended / room deleted)."""
         task = self.round_tasks.pop(room_id, None)
         if task is not None and not task.done():
             task.cancel()
         self.round_deadlines.pop(room_id, None)
+        try:
+            await self.room_controller.room_repo.clear_round_deadline(room_id)
+        except Exception as e:
+            logger.warning(f"Could not clear persisted deadline for {room_id}: {e}")
 
     async def _round_tick_loop(
         self, room_id: str, round_id: int, deadline_ms: int
@@ -316,14 +369,30 @@ class GameApplication:
         finally:
             if self.round_deadlines.get(room_id) == deadline_ms:
                 self.round_deadlines.pop(room_id, None)
+                try:
+                    await self.room_controller.room_repo.clear_round_deadline(
+                        room_id
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Could not clear expired deadline for room {room_id}: {e}"
+                    )
 
-    def _start_round_timer(
+    async def _start_round_timer(
         self, room_id: str, round_id: int, duration: int = ROUND_DURATION_SECONDS
     ) -> int:
         """Start (or restart) the authoritative countdown of a room."""
-        self._cancel_round_timer(room_id)
+        await self._cancel_round_timer(room_id)
         deadline_ms = int((time.time() + duration) * 1000)
         self.round_deadlines[room_id] = deadline_ms
+        try:
+            await self.room_controller.room_repo.set_round_deadline(
+                room_id, deadline_ms
+            )
+        except Exception as e:
+            # The in-memory timer still works for this process; only recovery
+            # after a restart is degraded.
+            logger.warning(f"Could not persist deadline for {room_id}: {e}")
         try:
             self.round_tasks[room_id] = asyncio.create_task(
                 self._round_tick_loop(room_id, round_id, deadline_ms)
@@ -334,8 +403,47 @@ class GameApplication:
             logger.warning(f"Could not start round timer for {room_id}: {e}")
         return deadline_ms
 
+    async def _restore_round_timers(self) -> None:
+        """Resume countdowns for rounds that were active when the gateway died.
+
+        Deadlines are persisted in Redis, so a fresh process can recreate the
+        tick loop instead of leaving the round stuck in LOCKED forever.
+        """
+        try:
+            room_ids = await self.room_controller.room_repo.get_room_ids()
+        except Exception as e:
+            logger.warning(f"Could not enumerate rooms for timer recovery: {e}")
+            return
+
+        restored = 0
+        for room_id in room_ids:
+            try:
+                status = await self.room_controller.get_round_status(room_id)
+                if status != RoundStatus.LOCKED:
+                    continue
+                deadline_ms = await self.room_controller.room_repo.get_round_deadline(
+                    room_id
+                )
+                if not deadline_ms:
+                    logger.warning(
+                        f"Room {room_id} is LOCKED but has no persisted deadline"
+                    )
+                    continue
+                round_id = await self.room_controller.get_current_round(room_id)
+                self.round_deadlines[room_id] = int(deadline_ms)
+                self.round_tasks[room_id] = asyncio.create_task(
+                    self._round_tick_loop(room_id, round_id, int(deadline_ms))
+                )
+                restored += 1
+            except Exception as e:
+                logger.warning(
+                    f"Could not restore timer for room {room_id}: {e}"
+                )
+        if restored:
+            logger.info(f"Restored countdown for {restored} active room(s)")
+
     async def _announce_executions(
-        self, room_id: str, round_id, result: dict
+        self, room_id: str, round_id, result: dict, revision: int = 0
     ) -> None:
         """Tell the whole room exactly who was executed this round.
 
@@ -365,6 +473,7 @@ class GameApplication:
         payload = {
             "room_id": room_id,
             "round_id": round_id,
+            "revision": revision,
             "players": players,
             "names": names,
             "message": f"☠️ Đã xử tử: {', '.join(names)}",
@@ -382,6 +491,36 @@ class GameApplication:
                 f"Failed to announce executions for room {room_id}: {e}",
                 exc_info=True,
             )
+
+    async def _record_round_history(
+        self, room_id: str, round_id, result: dict
+    ) -> None:
+        """Store the per-round summary used by the MC history chart.
+
+        The history list is also part of the room snapshot, so a refresh can
+        rebuild the chart instead of starting empty.
+        """
+        try:
+            round_number = int(round_id)
+        except (TypeError, ValueError):
+            round_number = round_id
+        try:
+            history = await self.room_controller.room_repo.get_history(room_id)
+            if any(
+                isinstance(entry, dict) and entry.get("round") == round_number
+                for entry in history
+            ):
+                return
+            await self.room_controller.room_repo.add_to_history(
+                room_id,
+                {
+                    "round": round_number,
+                    "average": round(float(result.get("average") or 0), 2),
+                    "target": round(float(result.get("target") or 0), 2),
+                },
+            )
+        except Exception as e:
+            logger.warning(f"Could not record history for room {room_id}: {e}")
 
     async def _enforce_round_link_limit(self, room_id: str) -> list:
         """When a match starts, demote extra links from the same device.
@@ -463,11 +602,14 @@ class GameApplication:
 
         result = event.get("result") or {}
         # The round is over: stop broadcasting the countdown.
-        self._cancel_round_timer(room_id)
+        await self._cancel_round_timer(room_id)
         try:
             await self.room_controller.end_round(room_id)
         except Exception as e:
             logger.warning(f"Could not close round {round_id} for room {room_id}: {e}")
+
+        revision = await self.room_controller.room_repo.next_revision(room_id)
+        await self._record_round_history(room_id, round_id, result)
 
         try:
             await socket_gateway.emit_async(
@@ -475,6 +617,7 @@ class GameApplication:
                 {
                     "room_id": room_id,
                     "round_id": round_id,
+                    "revision": revision,
                     "result": result,
                 },
                 to=f"room_{room_id}",
@@ -485,7 +628,7 @@ class GameApplication:
                 exc_info=True,
             )
 
-        await self._announce_executions(room_id, round_id, result)
+        await self._announce_executions(room_id, round_id, result, revision)
         await self._broadcast_room_state(room_id)
         logger.info(f"Broadcast round {round_id} result for room {room_id}")
 
@@ -521,15 +664,18 @@ class GameApplication:
             )
             return result
 
-        self._cancel_round_timer(room_id)
+        await self._cancel_round_timer(room_id)
         await self.room_controller.end_round(room_id)
         result_payload = result.get("result") or {}
+        revision = await self.room_controller.room_repo.next_revision(room_id)
+        await self._record_round_history(room_id, round_id, result_payload)
         try:
             await socket_gateway.emit_async(
                 "round_result_ready",
                 {
                     "room_id": room_id,
                     "round_id": round_id,
+                    "revision": revision,
                     "result": result_payload,
                 },
                 to=f"room_{room_id}",
@@ -540,7 +686,9 @@ class GameApplication:
                 exc_info=True,
             )
 
-        await self._announce_executions(room_id, round_id, result_payload)
+        await self._announce_executions(
+            room_id, round_id, result_payload, revision
+        )
         await self._broadcast_room_state(room_id)
         logger.info(
             f"Broadcast round {round_id} result for room {room_id} (inline)"
@@ -903,16 +1051,55 @@ class GameApplication:
         @socket_gateway.sio.on("submit_guess")
         async def on_submit_guess(sid, data):
             logger.info(f"Submit guess event from {sid}: {data}")
+            payload = data if isinstance(data, dict) else {}
+            room_id = str(payload.get("room_id") or "").strip().upper()
+            command_id = str(payload.get("command_id") or "").strip()[:80]
+            # Scope the idempotency key to the caller so two clients can never
+            # read each other's cached ACK.
+            identity = session_registry.player_id(sid) or sid
+            ack_key = (
+                f"room:{room_id}:submit_ack:{identity}:{command_id}"
+                if room_id and command_id
+                else ""
+            )
+
+            async def respond(message: dict) -> None:
+                """ACK every submit attempt so the client can stop waiting."""
+                body = dict(message)
+                if command_id:
+                    body["command_id"] = command_id
+                if ack_key:
+                    try:
+                        # Cache the response briefly: a retry with the same
+                        # command_id is answered without processing it twice.
+                        await redis_client.set(ack_key, body, ttl=120)
+                    except Exception as e:
+                        logger.warning(f"Could not cache submit ACK: {e}")
+                await socket_gateway.emit_async(
+                    "submit_guess_response", body, to=sid
+                )
+
             try:
-                room_id = str(data.get("room_id") or "").strip().upper()
-                data = {**data, "room_id": room_id}
+                # Idempotency: if this command already ran, replay its ACK.
+                if ack_key:
+                    try:
+                        cached = await redis_client.get_json(ack_key)
+                    except Exception as e:
+                        logger.warning(f"Could not read submit ACK cache: {e}")
+                        cached = None
+                    if cached:
+                        await socket_gateway.emit_async(
+                            "submit_guess_response", cached, to=sid
+                        )
+                        return
+
+                data = {**payload, "room_id": room_id}
 
                 # Never trust a client-supplied player_id: use the identity bound
                 # to this socket when it joined the room.
                 if not session_registry.is_mc(sid):
                     if session_registry.is_spectator(sid):
-                        await socket_gateway.emit_async(
-                            "submit_guess_response",
+                        await respond(
                             {
                                 "success": False,
                                 "error": (
@@ -920,17 +1107,18 @@ class GameApplication:
                                     "đóng khi ván đấu bắt đầu)"
                                 ),
                                 "code": "spectator",
-                            },
-                            to=sid,
+                            }
                         )
                         return
 
                     bound_player_id = session_registry.player_id(sid)
                     if not bound_player_id:
-                        await socket_gateway.emit_async(
-                            "error",
-                            {"error": "Join a room before submitting a guess"},
-                            to=sid,
+                        await respond(
+                            {
+                                "success": False,
+                                "error": "Join a room before submitting a guess",
+                                "code": "not_joined",
+                            }
                         )
                         return
                     data = {**data, "player_id": bound_player_id}
@@ -938,13 +1126,12 @@ class GameApplication:
                     # Eliminated players are spectators for the rest of the game.
                     score = await self.score_repo.get(room_id, bound_player_id)
                     if score and score.eliminated:
-                        await socket_gateway.emit_async(
-                            "submit_guess_response",
+                        await respond(
                             {
                                 "success": False,
                                 "error": "You have been eliminated and can no longer submit guesses",
-                            },
-                            to=sid,
+                                "code": "eliminated",
+                            }
                         )
                         return
 
@@ -953,7 +1140,9 @@ class GameApplication:
                 valid, error = validate_submit_guess(data)
                 if not valid:
                     logger.warning(f"Invalid submit_guess: {error}")
-                    await socket_gateway.emit_async("error", {"error": error}, to=sid)
+                    await respond(
+                        {"success": False, "error": error, "code": "invalid"}
+                    )
                     return
 
                 logger.info(f"Processing submit_guess for player {data.get('player_id')} in room {room_id}")
@@ -972,11 +1161,17 @@ class GameApplication:
                 else:
                     logger.warning(f"submit_guess rejected: {result.get('error')}")
 
-                await socket_gateway.emit_async("submit_guess_response", result, to=sid)
+                await respond(result)
 
             except Exception as e:
                 logger.error(f"Error in submit_guess: {e}", exc_info=True)
-                await socket_gateway.emit_async("error", {"error": str(e)}, to=sid)
+                await respond(
+                    {
+                        "success": False,
+                        "error": str(e),
+                        "code": "server_error",
+                    }
+                )
 
 
         @socket_gateway.sio.on("calculate_result")
@@ -1131,7 +1326,7 @@ class GameApplication:
 
                 round_id = await self.room_controller.start_round(room_id)
                 # The server owns the countdown and broadcasts it every second.
-                deadline_ms = self._start_round_timer(
+                deadline_ms = await self._start_round_timer(
                     room_id, round_id, ROUND_DURATION_SECONDS
                 )
                 logger.info(f"Room {room_id} started round {round_id}")
@@ -1346,7 +1541,7 @@ class GameApplication:
                     "delete_room_response", result, to=sid
                 )
                 if result.get("success"):
-                    self._cancel_round_timer(room_id)
+                    await self._cancel_round_timer(room_id)
                     try:
                         await socket_gateway.emit_async(
                             "room_closed",
@@ -1436,6 +1631,11 @@ class GameApplication:
     async def shutdown(self) -> None:
         """Shutdown handler"""
         logger.info("Application shutting down...")
+        for task in list(self.round_tasks.values()):
+            if task is not None and not task.done():
+                task.cancel()
+        self.round_tasks.clear()
+        # Deadlines stay in Redis: a replacement process will restore them.
         if self.event_consumer:
             self.event_consumer.stop()
         rabbitmq_client.disconnect()

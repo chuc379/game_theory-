@@ -47,7 +47,7 @@ class SocketGatewayTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(gateway.sio.calls), 1)
         self.assertEqual(gateway.sio.calls[0]["event"], "player_submitted")
-        self.assertEqual(gateway.sio.calls[0]["room"], "room_123")
+        self.assertEqual(gateway.sio.calls[0]["to"], "room_123")
 
 
 if __name__ == "__main__":

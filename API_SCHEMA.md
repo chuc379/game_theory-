@@ -87,6 +87,11 @@
 }
 ```
 - `round_status`: `WAITING` | `LOCKED` | `ENDED`.
+- `revision`: monotonically increasing room-state revision. Clients should
+  ignore a snapshot or revision-bearing event older than the last one applied.
+- `round_history`: completed round summaries in chronological order.
+- `last_result` and `last_result_round`: the most recently completed result,
+  included so clients can restore the results panel after reconnect or refresh.
 
 #### `request_room_state`
 - **Direction**: Client → Server
@@ -108,9 +113,17 @@
   "round_id": 1,
   "player_id": "usr_abc123",
   "player_name": "Nguyễn Văn A",
-  "guess_number": 22.5
+  "guess_number": 22.5,
+  "command_id": "guess-unique-client-generated-id"
 }
 ```
+
+`command_id` is optional for older clients. When provided, it is echoed in
+`submit_guess_response` and the response is cached briefly so retries using the
+same ID receive the same acknowledgement. A player may submit only one guess
+per round; a distinct command cannot overwrite an accepted guess. If a distinct
+command arrives after a guess was accepted, the server acknowledges success
+with the already-stored guess and `"duplicate": true`.
 
 - **Response** (`submit_guess_response`):
 ```json

@@ -42,7 +42,29 @@ class SubmitGuessUseCase:
                 guess_number=guess_number,
             )
 
-            await self.guess_repo.save(room_id, round_id, guess)
+            saved = await self.guess_repo.save(room_id, round_id, guess)
+            if not saved:
+                existing_guesses = await self.guess_repo.find_all(room_id, round_id)
+                existing_guess = next(
+                    (
+                        entry
+                        for entry in existing_guesses
+                        if entry.player_id == player_id
+                    ),
+                    None,
+                )
+                if existing_guess is None:
+                    return {
+                        "success": False,
+                        "error": "A guess has already been submitted for this round",
+                        "code": "already_submitted",
+                    }
+                return {
+                    "success": True,
+                    "message": "A guess was already submitted for this round",
+                    "guess": existing_guess.to_dict(),
+                    "duplicate": True,
+                }
 
             logger.info(f"Player {player_id} submitted guess {guess_number} in round {round_id}")
 

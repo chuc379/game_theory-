@@ -10,6 +10,8 @@ from src.shared.constants import (
     REDIS_ROOM_HISTORY,
     REDIS_ROOM_INFO,
     REDIS_ROOM_PLAYERS,
+    REDIS_ROOM_REVISION,
+    REDIS_ROOM_ROUND_DEADLINE,
     REDIS_ROOM_ROUND_STATUS,
     REDIS_ROOM_SCORES,
     RoundStatus,
@@ -35,6 +37,12 @@ class RoomCacheRepository:
 
     def _get_round_status_key(self, room_id: str) -> str:
         return REDIS_ROOM_ROUND_STATUS.format(room_id=room_id)
+
+    def _get_round_deadline_key(self, room_id: str) -> str:
+        return REDIS_ROOM_ROUND_DEADLINE.format(room_id=room_id)
+
+    def _get_revision_key(self, room_id: str) -> str:
+        return REDIS_ROOM_REVISION.format(room_id=room_id)
 
     async def get_current_round(self, room_id: str) -> int:
         """Get the authoritative round the room is currently on (0 = none started)"""
@@ -74,6 +82,52 @@ class RoomCacheRepository:
         except Exception as e:
             logger.error(f"Failed to write round status: {e}")
             raise
+
+    async def set_round_deadline(self, room_id: str, deadline_ms: int) -> None:
+        """Persist the authoritative deadline so a gateway restart can resume it."""
+        try:
+            key = self._get_round_deadline_key(room_id)
+            await self.cache.set(key, str(int(deadline_ms)))
+        except Exception as e:
+            logger.error(f"Failed to persist round deadline: {e}")
+            raise
+
+    async def get_round_deadline(self, room_id: str) -> Optional[int]:
+        """Read the persisted deadline (epoch milliseconds), if any."""
+        try:
+            key = self._get_round_deadline_key(room_id)
+            value = await self.cache.get(key)
+            return int(value) if value else None
+        except Exception as e:
+            logger.error(f"Failed to read round deadline: {e}")
+            return None
+
+    async def clear_round_deadline(self, room_id: str) -> None:
+        """Remove the deadline once the round has ended."""
+        try:
+            await self.cache.delete(self._get_round_deadline_key(room_id))
+        except Exception as e:
+            logger.warning(f"Failed to clear round deadline: {e}")
+
+    async def next_revision(self, room_id: str) -> int:
+        """Atomically bump the room revision.
+
+        Clients keep the highest revision they have seen and drop older
+        snapshots, so a delayed ``room_state`` can never roll the UI back.
+        """
+        try:
+            return await self.cache.incr(self._get_revision_key(room_id))
+        except Exception as e:
+            logger.warning(f"Failed to bump room revision: {e}")
+            return 0
+
+    async def get_revision(self, room_id: str) -> int:
+        try:
+            value = await self.cache.get(self._get_revision_key(room_id))
+            return int(value) if value else 0
+        except Exception as e:
+            logger.warning(f"Failed to read room revision: {e}")
+            return 0
 
     async def save_info(self, room_id: str, info: dict) -> None:
         """Save room info and keep the room index in sync"""
@@ -131,6 +185,8 @@ class RoomCacheRepository:
             self._get_history_key(room_id),
             self._get_current_round_key(room_id),
             self._get_round_status_key(room_id),
+            self._get_round_deadline_key(room_id),
+            self._get_revision_key(room_id),
             REDIS_ROOM_PLAYERS.format(room_id=room_id),
             REDIS_ROOM_SCORES.format(room_id=room_id),
         ]
@@ -139,6 +195,16 @@ class RoomCacheRepository:
             keys.extend(round_keys or [])
         except Exception as e:
             logger.warning(f"Could not enumerate round keys for room {room_id}: {e}")
+
+        try:
+            submit_ack_keys = await self.cache.keys(
+                f"room:{room_id}:submit_ack:*"
+            )
+            keys.extend(submit_ack_keys or [])
+        except Exception as e:
+            logger.warning(
+                f"Could not enumerate cached submit ACKs for room {room_id}: {e}"
+            )
 
         try:
             await self.cache.delete_many(*keys)
@@ -199,3 +265,7 @@ class RoomCacheRepository:
         except Exception as e:
             logger.error(f"Failed to get all rooms: {e}")
             return []
+
+    async def get_room_ids(self) -> List[str]:
+        """Public accessor used to restore timers after a gateway restart."""
+        return await self._room_ids()

@@ -103,6 +103,15 @@ class CalculateResultUseCase:
                 }
             )
 
+            # Persist the UI payload so a reconnect/reload can rebuild the
+            # results screen without replaying the event stream.
+            save_payload = getattr(self.result_repo, "save_payload", None)
+            if save_payload:
+                try:
+                    await save_payload(room_id, round_id, result_dict)
+                except Exception as e:
+                    logger.warning(f"Could not persist result payload: {e}")
+
             logger.info(
                 f"Round {round_id} result calculated (force={force_calculate}, "
                 f"convergence={convergence}): {result_dict}"

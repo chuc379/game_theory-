@@ -24,12 +24,42 @@ def _cors_allowed_origins():
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
+def _redis_manager():
+    """Optional shared room/broadcast manager for multiple gateway instances.
+
+    A single instance works without it. Set SOCKETIO_REDIS_MANAGER=true (and
+    SOCKETIO_REDIS_URL / REDIS_URL) when running more than one gateway process,
+    otherwise a broadcast emitted by one process never reaches clients connected
+    to another.
+    """
+    enabled = os.getenv("SOCKETIO_REDIS_MANAGER", "").strip().lower()
+    if enabled not in {"1", "true", "yes", "on"}:
+        return None
+
+    url = os.getenv("SOCKETIO_REDIS_URL") or os.getenv("REDIS_URL")
+    if not url:
+        logger.warning(
+            "SOCKETIO_REDIS_MANAGER is enabled but no Redis URL is configured"
+        )
+        return None
+
+    try:
+        from socketio import AsyncRedisManager
+
+        logger.info("Socket.IO is using the shared Redis manager")
+        return AsyncRedisManager(url)
+    except Exception as e:
+        logger.error(f"Could not create Socket.IO Redis manager: {e}")
+        return None
+
+
 class SocketGateway:
     """Socket.io gateway for real-time communication"""
 
     def __init__(self):
         self.sio = AsyncServer(
             async_mode="asgi",
+            client_manager=_redis_manager(),
             cors_allowed_origins=_cors_allowed_origins(),
             ping_timeout=60,
             ping_interval=25,

@@ -10,7 +10,11 @@ REDIS_ROUND_RESULT = "room:{room_id}:round:{round_id}:result"
 REDIS_ROOM_HISTORY = "room:{room_id}:history"
 REDIS_ROOM_CURRENT_ROUND = "room:{room_id}:current_round"
 REDIS_ROOM_ROUND_STATUS = "room:{room_id}:round_status"
+REDIS_ROOM_ROUND_DEADLINE = "room:{room_id}:round_deadline"
+REDIS_ROOM_REVISION = "room:{room_id}:revision"
 REDIS_ROOM_SCORES = "room:{room_id}:scores"
+# Full result payload (winners, scoreboard, guesses...) for snapshot recovery.
+REDIS_ROUND_RESULT_PAYLOAD = "room:{room_id}:round:{round_id}:result_payload"
 # Set of every room that currently exists, so listing does not depend on KEYS.
 REDIS_ROOMS_INDEX = "rooms:index"
 
